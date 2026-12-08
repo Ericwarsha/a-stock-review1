@@ -366,8 +366,24 @@ def fetch_fund_flow():
     in_top = vals[:5]
     out_top = vals[-5:][::-1] if len(vals) >= 5 else vals[::-1]
 
+    # ---- 退化护栏（2026-11-18 云端实测踩到）----
+    # 当天接口只对少数板块给出了有效净额，绝大多数板块的 f62 挤在 0 附近，
+    # 于是「净流出居前」挑出来的是 -0.18 / -0.17 / -0.16 / -0.16 / -0.16 这种
+    # **最接近 0 的负值**，报告层再算出「流出前 5 合计 -0.84 亿、流出是流入的 0.00 倍」
+    # —— 把「接口没给净流出数据」说成了「几乎没有净流出」。
+    # 判据：若最差的那一档净额绝对值还不到 0.5 亿、**且**流入侧规模明显大于流出侧，
+    #       说明这批数据里根本没有有效的净流出（而不是全市场真的没流出）
+    #       ⇒ 整块标为缺失（out_top 置空），由报告层写「数据暂未获取」。
+    out_degraded = False
+    if out_top:
+        worst = min(x.get("net_yi") or 0 for x in out_top)
+        tin = sum(x.get("net_yi") or 0 for x in in_top)
+        if abs(worst) < 0.5 and tin > 10:
+            out_degraded = True
+            out_top = []
+
     return {"in_top": in_top, "out_top": out_top, "boards": boards,
-            "universe": len(boards)}
+            "universe": len(boards), "out_degraded": out_degraded}
 
 
 def fetch_sina_sectors():
@@ -754,6 +770,30 @@ def _treasury_rows_xml(txt):
     return out
 
 
+def _treasury_real_rows_xml(txt):
+    """官方 XML 通道 → [(iso, v10_real), ...]，按日期倒序。
+
+    ⚠️ 真实收益率曲线的 XML 字段是 **TC_**（Treasury Coupon real yield），
+    与名义曲线的 BC_ 不同 —— 用 BC_ 解析真实曲线会一条都取不到。
+    """
+    pat_date = re.compile(r"<d:NEW_DATE[^>]*>([^<]+)</d:NEW_DATE>")
+    pat_10 = re.compile(r"<d:TC_10YEAR[^>]*>([^<]+)</d:TC_10YEAR>")
+    out = []
+    for blk in re.findall(r"<entry>(.*?)</entry>", txt, re.S):
+        m = pat_date.search(blk)
+        m10 = pat_10.search(blk)
+        if not (m and m10):
+            continue
+        try:
+            iso = m.group(1)[:10]
+            v10 = float(m10.group(1))
+        except (ValueError, AttributeError):
+            continue
+        out.append((iso, v10))
+    out.sort(key=lambda x: x[0], reverse=True)
+    return out
+
+
 def fetch_us_treasury_real():
     """10Y TIPS 实际收益率（美国财政部官方*真实*收益率曲线）。
 
@@ -771,7 +811,12 @@ def fetch_us_treasury_real():
                "?type=daily_treasury_real_yield_curve&field_tdr_date_value=%d"
                "&page&_format=csv" % (year, year))
     hdr = {"Referer": "https://home.treasury.gov/"}
-    t = _get_text(csv_url, hdr, enc="utf-8", retries=3, timeout=25)
+    # treasury.gov 偶发 SSL EOF（2026-11-11 实测），重试次数给足；
+    # CSV 仍拿不到时走官方 XML 通道（真实曲线用 TC_ 字段，不是 BC_）。
+    t = _get_text(csv_url, hdr, enc="utf-8", retries=5, timeout=30)
+    xml_url = ("https://home.treasury.gov/resource-center/data-chart-center/"
+               "interest-rates/pages/xml?data=daily_treasury_real_yield_curve"
+               "&field_tdr_date_value=%d" % year)
 
     series = []
     if t and "10 YR" in t:
@@ -794,6 +839,11 @@ def fetch_us_treasury_real():
                     series.append((iso, float(vs)))
                 except ValueError:
                     continue
+    if not series:
+        print("      [补源] 美财政部真实收益率曲线 CSV 不可用，改走官方 XML 通道")
+        tx = _get_text(xml_url, hdr, enc="utf-8", retries=3, timeout=35)
+        if tx:
+            series = _treasury_real_rows_xml(tx)
     if not series:
         return {}
     series.sort(key=lambda x: x[0], reverse=True)
@@ -837,7 +887,7 @@ def fetch_us_treasury():
     hdr = {"Referer": "https://home.treasury.gov/"}
 
     series = []
-    t = _get_text(csv_url, hdr, enc="utf-8", retries=3, timeout=25)
+    t = _get_text(csv_url, hdr, enc="utf-8", retries=5, timeout=30)
     if t and "10 Yr" in t:
         series = _treasury_rows_csv(t)
     if not series:
@@ -1034,6 +1084,29 @@ def fetch_launch_calendar():
     return out
 
 
+_DJ_CACHE = {}
+
+
+def _danjuan_items():
+    """蛋卷指数估值**全量** items（进程内缓存，一轮只请求一次）。
+
+    接口一次返回 63 只指数的 股息率/PE/PB/PE分位/PB分位/eva_type，
+    【②】【③】的判定与「全市场估值扫描」共用这一份数据。
+    """
+    if "items" in _DJ_CACHE:
+        return _DJ_CACHE["items"]
+    txt = _get_text(config.DANJUAN_EVA_API, config.DANJUAN_EVA_HEADERS,
+                    enc="utf-8", retries=3, timeout=25)
+    items = []
+    if txt:
+        try:
+            items = ((json.loads(txt).get("data") or {}).get("items")) or []
+        except Exception:
+            items = []
+    _DJ_CACHE["items"] = items
+    return items
+
+
 def fetch_index_valuation():
     """指数估值：股息率 / PE / PB / 历史分位（蛋卷指数估值）。
 
@@ -1042,7 +1115,8 @@ def fetch_index_valuation():
       JSON：data.items[] → index_code / name / yeild(股息率,小数)
             / pe / pb / pe_percentile / pb_percentile / eva_type / date
 
-    用途：第十章【②】电力与公用事业（压舱底仓）的"信号检查"。
+    用途：第十章【②】电力与公用事业（压舱底仓）的"信号检查"、
+          以及【③】消费/食品/白酒族（2026-11-17 新增）。
       原先整块写「股息率分位数据暂未获取（需第三方终端）」，实测：
         · 当前股息率、PE、PB、PE/PB 历史分位 → 可得
         · 股息率**自身的**历史分位 → 蛋卷 yield_history / dividend 接口
@@ -1050,15 +1124,7 @@ def fetch_index_valuation():
       ⇒ 这里只取可得部分；报告层必须写明「股息率历史分位仍缺」，
         不得用 PE 分位冒充股息率分位。
     """
-    txt = _get_text(config.DANJUAN_EVA_API, config.DANJUAN_EVA_HEADERS,
-                    enc="utf-8", retries=3, timeout=25)
-    if not txt:
-        return {}
-    try:
-        j = json.loads(txt)
-    except Exception:
-        return {}
-    items = ((j.get("data") or {}).get("items")) or []
+    items = _danjuan_items()
     out = {}
     for it in items:
         code = it.get("index_code")
@@ -1080,6 +1146,47 @@ def fetch_index_valuation():
     return out
 
 
+def fetch_valuation_scan():
+    """全市场估值扫描（蛋卷 63 只指数，供第十章「全市场估值扫描」小节）。
+
+    ⚠️ **PE ≤ 0 的指数必须单独剔除**：板块整体亏损时 PE 为 0/负，蛋卷给出的
+    pe_percentile 是**退化值**（实测国证地产 PE=0 → 分位 0%），若当成「零分位
+    极度低估」就是把「PE 不可用」误报成「极度低估」。这类指数单列
+    `pe_unavailable`，报告里如实写「PE 不可用（板块亏损）」。
+    """
+    cfgsc = config.VALUATION_SCAN
+    items = _danjuan_items()
+    out = {"total": len(items), "date": "", "pe_cheap": [], "high_yield": [],
+           "hits": [], "pe_unavailable": [], "src": "蛋卷指数估值",
+           "thr": dict(cfgsc)}
+    if not items:
+        return out
+    out["date"] = items[0].get("date") or ""
+    for it in items:
+        y = _f(it.get("yeild"))
+        pe = _f(it.get("pe"))
+        pep = _f(it.get("pe_percentile"))
+        pbp = _f(it.get("pb_percentile"))
+        rec = {"name": it.get("name") or "", "code": it.get("index_code") or "",
+               "yield": y, "pe": pe, "pe_pct": pep, "pb_pct": pbp,
+               "eva_type": it.get("eva_type") or ""}
+        if pe is None or pe <= 0:
+            # PE 不可用：分位一律不作数，另列
+            out["pe_unavailable"].append(rec)
+            continue
+        if pep is not None and pep <= cfgsc["pe_pct_max"]:
+            out["pe_cheap"].append(rec)
+        if y is not None and y >= cfgsc["yield_min"]:
+            out["high_yield"].append(rec)
+        if (y is not None and y >= cfgsc["hit_yield_min"]
+                and pep is not None and pep <= cfgsc["pe_pct_max"]):
+            out["hits"].append(rec)
+    out["pe_cheap"].sort(key=lambda r: (r["pe_pct"] if r["pe_pct"] is not None else 9))
+    out["high_yield"].sort(key=lambda r: -(r["yield"] or 0))
+    out["hits"].sort(key=lambda r: (r["pe_pct"] if r["pe_pct"] is not None else 9))
+    return out
+
+
 def fetch_fund_nav():
     """场外基金最新净值（天天基金历史净值接口 lsjz）。
 
@@ -1091,26 +1198,46 @@ def fetch_fund_nav():
       · 场外基金**盘中无报价**，净值在每个交易日收盘后由基金公司披露，
         通常滞后 1 个交易日（QDII 滞后 2~3 天）→ 表里必须带「净值日期」列。
       · 只取单位净值 DWJZ（不含分红再投累计值 LJJZ），与持仓份额口径一致。
-      · 每日净值涨跌 JZZZL 是真实值；**不**据此折算持仓金额（缺份额）。
+      · 每日净值涨跌 JZZZL 是真实值。
+      · ⚠️ 接口每页固定只给 20 条（pageSize 传 40 也只返 20）→ 抓 2 页，
+        才能同时拿到「锚定日净值」与「最新净值」。
+
+    ★ 份额锚点换算（2026-11-20 新增）：
+      份额 = App 快照市值 ÷ 锚定日单位净值（config.FUND_NAV_ANCHOR）
+      当前市值 = 份额 × 最新单位净值；当前收益率 = (当前市值 − 投入) ÷ 投入
+      ⇒ 基金端止盈档位从「一个月前的快照口径」改成「最新净值实时口径」。
+      ⚠️ 前提是快照之后没有申购/赎回；若已交易，份额会有偏差。
     """
     from concurrent.futures import ThreadPoolExecutor
 
+    acc_by_code = {f[0]: f for f in config.FUND_ACCOUNT}
+
     def one(code):
-        url = config.FUND_NAV_API % code
-        txt = _get_text(url, config.FUND_NAV_HEADERS, enc="utf-8",
-                        retries=3, timeout=25)
-        if not txt:
+        rows = []
+        for pg in (1, 2):
+            url = config.FUND_NAV_API_HIST % (code, pg)
+            txt = _get_text(url, config.FUND_NAV_HEADERS, enc="utf-8",
+                            retries=3, timeout=25)
+            if not txt:
+                continue
+            try:
+                j = json.loads(txt)
+                rs = ((j.get("Data") or {}).get("LSJZList")) or []
+            except Exception:
+                rs = []
+            if not rs:
+                break
+            rows.extend(rs)
+            if len(rs) < 20:
+                break
+        if not rows:
             return code, None
         try:
-            j = json.loads(txt)
-            rows = ((j.get("Data") or {}).get("LSJZList")) or []
-            if not rows:
-                return code, None
             r0 = rows[0]
             nav = _f(r0.get("DWJZ"))
             if nav is None:
                 return code, None
-            return code, {
+            item = {
                 "nav": nav,
                 "acc_nav": _f(r0.get("LJJZ")),
                 "pct": _f(r0.get("JZZZL")),
@@ -1118,6 +1245,26 @@ def fetch_fund_nav():
                 "prev_nav": _f(rows[1].get("DWJZ")) if len(rows) > 1 else None,
                 "src": "天天基金历史净值",
             }
+            # ---- 份额锚点换算 ----
+            anchor = None
+            for it in rows:
+                if (it.get("FSRQ") or "") == config.FUND_NAV_ANCHOR:
+                    anchor = _f(it.get("DWJZ"))
+                    break
+            acc = acc_by_code.get(code)
+            if anchor and acc:
+                try:
+                    inv = float(acc[4])
+                    gain = float(acc[5])
+                    shares = (inv + gain) / anchor
+                    mv_now = shares * nav
+                    item["anchor_nav"] = anchor
+                    item["shares"] = shares
+                    item["mv_now"] = mv_now
+                    item["rate_now"] = ((mv_now - inv) / inv * 100.0) if inv else None
+                except Exception:
+                    pass
+            return code, item
         except Exception:
             return code, None
 
@@ -1133,7 +1280,30 @@ def fetch_fund_nav():
     return out
 
 
-def fetch_csindex_pe():
+def _norm_index_pairs(pairs):
+    """把指数清单统一成 [(code, 展示名, 蛋卷键)]。
+
+    兼容两种写法：
+      · METAL_INDEXES           → [(code, name)]
+      · DIVIDEND_PE_INDEXES     → {code: (name, 蛋卷键)}
+    """
+    out = []
+    if isinstance(pairs, dict):
+        for code, v in pairs.items():
+            if isinstance(v, (list, tuple)):
+                out.append((code, v[0], (v[1] if len(v) > 1 else None)))
+            else:
+                out.append((code, v, None))
+    else:
+        for item in pairs:
+            code = item[0]
+            name = item[1]
+            dj = item[2] if len(item) > 2 else None
+            out.append((code, name, dj))
+    return out
+
+
+def fetch_csindex_pe(pairs=None, thr=None):
     """中证指数 PE 历史分位（中证官网 index-perf 自算）。
 
     数据源（2026-10-30 实测）：
@@ -1145,12 +1315,20 @@ def fetch_csindex_pe():
     用途：第十章【①】稀有小金属的 PE 历史分位。
       中证官网不提供股息率，蛋卷 63 个指数里也没有金属行业 →
       金属类的「股息率腿」缺数据，报告里如实写明，不拿别的指数的股息率凑。
+
+    2026-11-17 扩展：同一函数也用于【②】红利系
+      （000922 / 000015 / H30269，⚠️ 代码不带交易所前缀，否则返回 0 行），
+      用中证官网 10 年日K自算 PE 分位，与蛋卷口径交叉验证并给出阈值可达性。
     """
+    if pairs is None:
+        pairs = config.METAL_INDEXES
+    if thr is None:
+        thr = config.VALUATION_RULE["metal"]["pe_pct_max"]
     out = {}
     today = datetime.now(CST).date()
     end = today.strftime("%Y%m%d")
     start = (today.replace(year=today.year - 10)).strftime("%Y%m%d")
-    for code, name in config.METAL_INDEXES:
+    for code, name, dj_key in _norm_index_pairs(pairs):
         url = config.CSINDEX_PERF_API % (code, start, end)
         txt = _get_text(url, config.CSINDEX_HEADERS, enc="utf-8",
                         retries=3, timeout=30)
@@ -1161,6 +1339,7 @@ def fetch_csindex_pe():
         except Exception:
             continue
         vals = []
+        series = []          # [(iso_date, pe)]，按时间升序（官网返回顺序即升序）
         last_pe = None
         last_date = None
         for r in arr:
@@ -1168,19 +1347,39 @@ def fetch_csindex_pe():
             if pe is None or pe <= 0:
                 continue
             vals.append(pe)
+            raw_d = (r.get("tradeDate") or "").strip()
+            iso_d = ""
+            if len(raw_d) == 8 and raw_d.isdigit():
+                iso_d = "%s-%s-%s" % (raw_d[:4], raw_d[4:6], raw_d[6:])
+            series.append((iso_d, pe))
             last_pe = pe
-            last_date = r.get("tradeDate") or ""
+            last_date = raw_d
         if not vals:
             continue
         below = sum(1 for v in vals if v <= last_pe)
         out[code] = {
             "name": name,
+            "dj_key": dj_key,
             "pe": last_pe,
             "pe_pct": below / float(len(vals)),
             "bars": len(vals),
             "date": last_date,
             "src": "中证指数官网 index-perf（peg 字段＝PE，自算分位）",
         }
+        # ---- 阈值可达性：历史上「PE 分位 ≤ 阈值」的天数与最近一次日期 ----
+        # 逐日滚动分位（截至当日的扩张窗口），回答「这条腿多久就位过、上次是什么时候」。
+        # 有了它，报告才能说明「PE 腿已就位/差多少」，而不是只写通过/不通过。
+        le_days = 0
+        last_le_date = None
+        for i, (_d_i, pe_i) in enumerate(series):
+            pi = sum(1 for _dd, v in series[:i + 1] if v <= pe_i) / float(i + 1)
+            if pi <= thr:
+                le_days += 1
+                last_le_date = _d_i or None
+        out[code]["pe_pct_le_thr_days"] = le_days
+        out[code]["pe_pct_le_thr_ratio"] = le_days / float(len(series))
+        out[code]["last_le_thr_date"] = last_le_date
+        out[code]["pe_pct_thr"] = thr
     return out
 
 
@@ -1443,6 +1642,23 @@ def _low_pct(v):
     return round((lo - prev) / prev * 100, 2)
 
 
+def _day_move_phrase(pct, pct_s=None):
+    """当日涨跌幅的措辞：区分收平 / 上涨 / 下跌。
+
+    ⚠️ 不能一律写「跌幅」：2026-11-23 实测 601106 收 2.66、涨 +0.38%，
+    旧措辞「当日跌幅 0.38%」把上涨说成跌幅，读起来像漏了负号。
+    """
+    if pct is None:
+        return "当日涨跌幅%s" % config.NA
+    if pct_s is None:
+        pct_s = "%.2f%%" % pct
+    if pct == 0:
+        return "当日收平（涨跌幅 0.00%）"
+    if pct > 0:
+        return "当日上涨 %s" % pct_s
+    return "当日跌幅 %s" % pct_s
+
+
 def _intraday_hits(ladder, low):
     """盘中最低价击穿的档位（从高到低）。同花顺预警是盘中实时触发的，
     只用收盘价判定会漏掉 V 型反转日里盘中已跌穿、收盘又拉回来的档位。"""
@@ -1499,10 +1715,27 @@ def evaluate_triggers(portfolio):
         drop_ok = pct is not None and pct <= config.T_BUY_MAX_DROP
         t_ok = price_ok and drop_ok
         pct_s = "%.2f%%" % pct if pct is not None else config.NA
-        t_note = ("已触发（价格 %.2f ≤ %.2f，跌幅 %s）"
-                  % (px, config.T_BUY, pct_s) if t_ok else
-                  "未触发，价格 %.2f（需 ≤ %.2f，尚差 %.2f），跌幅 %s（需 ≤ %.0f%%）"
-                  % (px, config.T_BUY, px - config.T_BUY, pct_s, config.T_BUY_MAX_DROP))
+        if t_ok:
+            t_note = ("已触发（价格 %.2f ≤ %.2f，跌幅 %s）"
+                      % (px, config.T_BUY, pct_s))
+        elif price_ok and not drop_ok:
+            # ⚠️ 价格条件已满足时**不能**再写「尚差 -0.05」——
+            #    负数差额读起来像「还差 0.05 元」，而实际是价格已经够低了，
+            #    真正卡住的是跌幅条件（2026-11-13 实测：2.76 ≤ 2.81 但跌幅 −2.13%）。
+            # ⚠️ 措辞必须区分三种方向（2026-11-23 实测：601106 收 2.66、涨 +0.38%，
+            #    旧措辞写成「当日跌幅 0.38%」—— 把上涨说成跌幅，读起来像漏了负号）：
+            #      pct == 0 → 当日收平；pct > 0 → 当日上涨；pct < 0 → 当日跌幅。
+            _drop_s = _day_move_phrase(pct, pct_s)
+            t_note = ("未触发，价格 %.2f 已满足 ≤ %.2f 买点，但%s未达 ≤ %.0f%%"
+                      % (px, config.T_BUY, _drop_s, config.T_BUY_MAX_DROP))
+        elif drop_ok and not price_ok:
+            t_note = ("未触发，跌幅 %s 已满足 ≤ %.0f%%，但价格 %.2f 仍高于买点 %.2f（尚差 %.2f）"
+                      % (pct_s, config.T_BUY_MAX_DROP, px, config.T_BUY,
+                         px - config.T_BUY))
+        else:
+            t_note = ("未触发，价格 %.2f（需 ≤ %.2f，尚差 %.2f），%s未达 ≤ %.0f%%"
+                      % (px, config.T_BUY, px - config.T_BUY,
+                         _day_move_phrase(pct, pct_s), config.T_BUY_MAX_DROP))
     # 盘中口径：最低价与最低价对应的跌幅同时满足才算盘中触发
     t_intra = bool(lo is not None and lo <= config.T_BUY
                     and lo_pct is not None and lo_pct <= config.T_BUY_MAX_DROP)
@@ -1633,13 +1866,35 @@ def main():
     val = _safe("指数估值", fetch_index_valuation, {})
     fnav = _safe("场外基金净值", fetch_fund_nav, {})
     cpe = _safe("中证金属PE分位", fetch_csindex_pe, {})
+    cped = _safe("中证红利PE分位",
+                 lambda: fetch_csindex_pe(config.DIVIDEND_PE_INDEXES,
+                                         config.VALUATION_RULE["dividend"]["pe_pct_max"]),
+                 {})
+    cpec = _safe("中证消费PE分位",
+                 lambda: fetch_csindex_pe(config.CONSUMER_PE_INDEXES,
+                                         config.VALUATION_RULE["consumer"]["pe_pct_max"]),
+                 {})
+    vscan = _safe("全市场估值扫描", fetch_valuation_scan, {})
     mk = _safe("监控标的日K", fetch_monitor_klines, {})
-    print("      发射日历 %d 条｜指数估值 %d 个｜基金净值 %d/%d 只｜金属PE分位 %d 个｜日K %d 个"
+    print("      发射日历 %d 条｜指数估值 %d 个｜基金净值 %d/%d 只｜金属PE分位 %d 个｜"
+          "红利PE分位 %d 个｜消费PE分位 %d 个｜日K %d 个"
           % (len(launches), len(val), len(fnav), len(config.FUND_ACCOUNT),
-             len(cpe), len(mk)))
+             len(cpe), len(cped), len(cpec), len(mk)))
     for _c, _info in cpe.items():
         print("      %s %s PE=%.2f 分位=%.1f%%（%d 根K线）"
               % (_c, _info["name"], _info["pe"], _info["pe_pct"] * 100, _info["bars"]))
+    for _c, _info in cped.items():
+        print("      %s %s PE=%.2f 分位=%.1f%%（%d 根K线，PE≤30%% 最近一次 %s）"
+              % (_c, _info["name"], _info["pe"], _info["pe_pct"] * 100, _info["bars"],
+                 _info.get("last_le_thr_date") or "—"))
+    for _c, _info in cpec.items():
+        print("      %s %s PE=%.2f 分位=%.1f%%（%d 根K线，PE≤30%% 最近一次 %s）"
+              % (_c, _info["name"], _info["pe"], _info["pe_pct"] * 100, _info["bars"],
+                 _info.get("last_le_thr_date") or "—"))
+    print("      全市场扫描 %d 只指数｜低PE分位 %d｜高股息 %d｜低估命中 %d｜PE不可用 %d"
+          % (vscan.get("total") or 0, len(vscan.get("pe_cheap") or []),
+             len(vscan.get("high_yield") or []), len(vscan.get("hits") or []),
+             len(vscan.get("pe_unavailable") or [])))
     print("[9/9] 触发判定 ...")
     trig = evaluate_triggers(pf)
 
@@ -1655,7 +1910,9 @@ def main():
         "broad_etfs": broad, "news": news, "proxy_etf": proxy,
         "sectors": sectors,
         "launches": launches, "valuation": val,
-        "fund_nav": fnav, "csindex_pe": cpe, "monitor_klines": mk,
+        "fund_nav": fnav, "csindex_pe": cpe, "csindex_pe_div": cped,
+        "csindex_pe_cons": cpec, "valuation_scan": vscan,
+        "monitor_klines": mk,
         "triggers": trig, "triggered_count": up, "trigger_total": len(trig),
         "intraday_triggered_count": iup,
     }

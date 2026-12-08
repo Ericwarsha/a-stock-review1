@@ -2,8 +2,10 @@
 """
 A股每日复盘 - HTML 生成器（纯标准库）
 
-结构与《01-复盘模板.md》v2.0 对齐，共 12 块：
-  【一】~【十】十章 + 【新因子预留位】 + 附录:关键数据汇总
+结构与《01-复盘模板.md》v2.0 对齐，共 13 块：
+  【一】~【十】十章 + 【四·补 新因子预留位】+ 【六·补 基金账户】+ 附录:关键数据汇总
+块数**从 NAV 列表派生**（header 里写 len(NAV)），不要再硬编码数字 ——
+2026-11-11 实测踩到：头部一直写「共 12 块」，实际渲染 13 个 section。
 缺数据一律渲染为"数据暂未获取"，绝不编造。
 
 模板使用 {name} 占位符 + str.replace 注入，避免 % 格式化在大模板中错位。
@@ -204,21 +206,43 @@ def gold_factor(d):
     真实机会成本。改为用**实际利率**（TIPS，美国财政部官方真实收益率曲线）：
     黄金对实际利率负相关。实测 TIPS 10Y 低于 2.00% 的交易日占 39.9%（83/208）。
 
-    数据缺口时 known=False —— 既不宣称触发，也不宣称未触发。
+    数据缺口时按「每条腿独立判定」处理 —— 既不宣称触发，也不宣称未触发。
+
+    ⚠️ 双因子是 **OR** 关系（任一因子达标即触发），因此一条腿缺失时：
+      · 绝不能把**另一条已知的腿**也写成「数据暂未获取」；
+      · 也绝不能因为缺一条腿，就把**已经成立的信号**降级成「无法判定」。
+    判定档位（status）：
+      trigger      任一已知腿达标            → 结论确定（信号成立）
+      not_trigger  两条腿都已知且都不达标      → 结论确定（未满足）
+      partial      已知腿都不达标 + 另一腿缺失 → 条件不全（不能判「未满足」）
+      unknown      两条腿都缺失                → 无法判定
     """
     g = d.get("global") or {}
     b_th = config.GOLD_FACTOR_BRENT
     y_th = config.GOLD_FACTOR_TIPS_10Y
     brent = (g.get("BRENT") or {}).get("close")
     tips = (g.get("US10Y_REAL") or {}).get("close")
-    b_ok = brent is not None and brent < b_th
-    y_ok = tips is not None and tips < y_th
+    b_known = brent is not None
+    y_known = tips is not None
+    b_ok = b_known and brent < b_th
+    y_ok = y_known and tips < y_th
+    any_sat = b_ok or y_ok
+    if any_sat:
+        status = "trigger"
+    elif b_known and y_known:
+        status = "not_trigger"
+    elif b_known or y_known:
+        status = "partial"
+    else:
+        status = "unknown"
     return {"brent": brent, "tips": tips, "b_th": b_th, "y_th": y_th,
             "b_ok": b_ok, "y_ok": y_ok,
-            "known": brent is not None and tips is not None,
-            "trigger": b_ok or y_ok,
-            "b_gap": (brent - b_th) if brent is not None else None,
-            "y_gap": (tips - y_th) if tips is not None else None,
+            "b_known": b_known, "y_known": y_known,
+            "known": status != "unknown",
+            "status": status,
+            "trigger": any_sat,
+            "b_gap": (brent - b_th) if b_known else None,
+            "y_gap": (tips - y_th) if y_known else None,
             "u": g.get("US10Y_REAL") or {},
             "u_nom": g.get("US10Y") or {}}
 
@@ -264,13 +288,23 @@ def breadth_state(d):
 
 
 def amt_chg(d):
-    """两市成交额环比 %。需要指数带 prev_amount，否则 None。"""
+    """两市成交额环比 %。需要两市**都**带 prev_amount，否则 None。
+
+    ⚠️ 2026-12-07 实测踩到的坑：东财历史日K通道失败时，只回填了沪市
+    （000001 prev_amount=9342 亿），深市 prev_amount 缺失。旧写法把缺失当 0
+    累加进上一日成交额，于是 (15743 − 9342) / 9342 = **+68.53%** ——
+    拿沪市单市当两市分母，凭空造出"大幅放量 68.5%"的假结论（实际两市是缩量）。
+    ⇒ 任何一个市场的 prev_amount 缺失，一律判「不可比」，返回 None。
+    """
     ix = d.get("indexes") or {}
     cur = prev = 0
     for k in ("000001", "399001"):
         v = ix.get(k) or {}
         cur += v.get("amount") or 0
-        prev += v.get("prev_amount") or 0
+        pa = v.get("prev_amount")
+        if pa is None:
+            return None          # 任一市场缺上一日成交额 ⇒ 不可比，不猜
+        prev += pa
     if not cur or not prev:
         return None
     return (cur - prev) / prev * 100
@@ -420,6 +454,19 @@ def valuation_dual(yield_v, pe_pct, rule):
     if not y_ok:
         return "不低估（股息率未达阈值）", False, ""
     return "不低估（PE分位偏高）", False, ""
+
+
+def dual_short(st):
+    """把 valuation_dual 的状态串压成短标签。
+
+    目的：正文句子里不要出现「（不低估（两腿均未过））」这种嵌套括号。
+    表格单元格仍用完整状态串。
+    """
+    if st.startswith("不低估（") and st.endswith("）"):
+        return st[len("不低估（"):-1]
+    if st.startswith("低估·"):
+        return st[len("低估·"):]
+    return st
 
 
 def rel_streak(closes, bench):
@@ -627,6 +674,15 @@ def sec2(d):
                        '接口限流导致，取数失败项已在数据层如实记录。</p>' % (cov, bt))
     else:
         cov_txt = ""
+    # ⚠️ 净流出侧退化（2026-11-18 云端实测）：接口这次只给了少数板块的有效净额，
+    #    其余挤在 0 附近 ⇒ 「净流出居前」挑出来的是 -0.18/-0.17 这种最接近 0 的负值。
+    #    绝不能把它当净流出排名（那会算出「流出前5合计 -0.84 亿、0.00 倍」）。
+    #    数据层已把 out_top 置空并打 out_degraded 标记，这里如实说明原因。
+    if f.get("out_degraded"):
+        cov_txt += ("<p><span class='tag y'>净流出侧数据退化</span>"
+                    "本次接口未返回有效的板块净流出数据（最差板块净额不足 0.5 亿），"
+                    "<b>净流出居前与流出/流入倍数一律标为数据暂未获取</b>，"
+                    "不把接近 0 的数值当成净流出排名。</p>")
 
     tpl = """
 <section id="s2"><h2>二、资金面（主力资金 + 市场热度）</h2>
@@ -741,35 +797,122 @@ def _orow(d, label, key, dp=2, chg_html=None, note=""):
             % (label, val, chg, src))
 
 
+def _news_hit(text, words):
+    for w in words:
+        if w in (text or ""):
+            return w
+    return None
+
+
+def _news_score(title):
+    """快讯重要度打分：命中宏观/政策/商品/地缘 = 3 分，命中持仓或组合方向 = 2 分。
+
+    词表**刻意不收录热门个股名**（英伟达、特斯拉之类）—— 这正是"任何股票动向都不写入"
+    的落地方式：个股行情播报、异动传闻因为不命中任何词，会被自动剔除。
+    """
+    t = title or ""
+    if _news_hit(t, config.NEWS_TIER_MACRO):
+        return 3
+    if _news_hit(t, config.NEWS_TIER_HOLD):
+        return 2
+    return 0
+
+
+def _news_tier(title):
+    t = title or ""
+    if _news_hit(t, config.NEWS_TIER_MACRO):
+        return "宏观/政策"
+    if _news_hit(t, config.NEWS_TIER_HOLD):
+        return "持仓方向"
+    return ""
+
+
+def filter_news(news):
+    """消息面「只挑重点」。
+
+    快讯：两源合并 → 打分 → 标题去重 → 按(分数降序, 时间倒序)排序 → 取前 N 条。
+    公告：命中重点类别才留；重点类别与例行表述同时命中时降级（排在后面），只命中
+    例行表述的直接剔除。
+    原始条数、命中条数、保留条数一并返回，写进报告 —— 筛选过程不做成黑箱。
+    """
+    news = news or {}
+    raw = []
+    for it in news.get("kuaixun") or []:
+        raw.append(("东财7x24", it))
+    for it in news.get("ths") or []:
+        raw.append(("同花顺", it))
+
+    scored = []
+    for src, it in raw:
+        title = it.get("title") or ""
+        sc = _news_score(title)
+        if sc < config.NEWS_TIER_MIN:
+            continue
+        scored.append({"src": src, "time": it.get("time") or "", "title": title,
+                       "score": sc, "tier": _news_tier(title)})
+
+    seen, uniq = set(), []
+    for it in scored:
+        k = re.sub(r"\s+", "", it["title"])[:12]
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        uniq.append(it)
+    uniq.sort(key=lambda x: x["time"], reverse=True)     # 同分按时间倒序
+    uniq.sort(key=lambda x: x["score"], reverse=True)     # 稳定排序 → 分数降序
+
+    ann_raw = news.get("ann") or []
+    ann_keep = []
+    for it in ann_raw:
+        blob = "%s %s" % (it.get("title") or "", it.get("type") or "")
+        if not _news_hit(blob, config.NEWS_ANN_KEYWORDS):
+            continue
+        minor = bool(_news_hit(blob, config.NEWS_ANN_EXCLUDE))
+        ann_keep.append({"item": it, "minor": minor})
+    ann_keep.sort(key=lambda x: x["item"].get("date") or "", reverse=True)
+    ann_keep.sort(key=lambda x: x["minor"])               # 重点在前、例行表述在后
+
+    return {"items": uniq[:config.NEWS_MAX_ITEMS],
+            "raw_total": len(raw),
+            "raw_kx": len(news.get("kuaixun") or []),
+            "raw_ths": len(news.get("ths") or []),
+            "scored": len(uniq),
+            "ann": [x["item"] for x in ann_keep[:config.NEWS_ANN_MAX]],
+            "ann_raw": len(ann_raw),
+            "ann_scored": len(ann_keep),
+            "kx_date": news.get("kx_date")}
+
+
 def sec4(d):
     g = d.get("global") or {}
     news = d.get("news") or {}
 
-    # ---------- 国内政策 / 7x24 快讯 ----------
-    kx = news.get("kuaixun") or []
-    kx_rows = ""
-    for it in kx[:25]:
-        ts = (it.get("time") or "")[-8:]
-        kx_rows += ("<tr><td>%s</td><td>%s</td></tr>"
-                    % (ts or "—", it.get("title") or "—"))
-    if not kx_rows:
-        kx_rows = ("<tr><td colspan='2' class='na'>%s —— 快讯接口未返回数据</td></tr>"
-                   % NA)
-    kx_note = ("东方财富 7x24 快讯，日期 <b>%s</b>，按时间倒序取前 %d 条。"
-               % (news.get("kx_date") or NA, min(25, len(kx)))) if kx else \
-              "本节需人工补充（脚本未接入新闻源时如实标注）。"
+    # ---------- 消息面：只挑重点（两源合并去重后按重要度筛选） ----------
+    nf = filter_news(news)
+    items = nf["items"]
+    n_rows = ""
+    for it in items:
+        n_rows += ("<tr><td>%s</td><td><b>%s</b></td><td>%s</td><td>%s</td></tr>"
+                   % (it["time"][5:16] or "—", it["tier"], it["title"], it["src"]))
+    if not n_rows:
+        n_rows = ("<tr><td colspan='4' class='na'>%s —— 原始 %d 条快讯均未命中重点规则</td></tr>"
+                  % (NA, nf["raw_total"]))
 
-    # ---------- 同花顺快讯（第二源）----------
-    ths = news.get("ths") or []
-    ths_rows = ""
-    for it in ths[:15]:
-        ts = (it.get("time") or "")[5:16]
-        ths_rows += ("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
-                     % (ts or "—", it.get("title") or "—",
-                        it.get("tag") or "—", it.get("source") or "—"))
-    if not ths_rows:
-        ths_rows = ("<tr><td colspan='4' class='na'>%s —— 同花顺快讯接口未返回数据</td></tr>"
-                    % NA)
+    kx_date = nf["kx_date"] or NA
+    sync_note = ""
+    td = d.get("trade_date") or ""
+    if nf["kx_date"] and td and nf["kx_date"] != td:
+        sync_note = ("　⚠️ <b>消息面来源日期 %s 与行情日 %s 不同步</b> —— "
+                     "快讯接口只返回最近若干条、无法回溯补当日，"
+                     "本次为非交易日补跑所致，看消息面时别当成 %s 当天的消息。"
+                     % (nf["kx_date"], td, td))
+    n_note = ("快讯源：东方财富 7x24 <b>%d</b> 条 ＋ 同花顺 <b>%d</b> 条，合并去重后按重点规则打分，"
+              "只保留<b>宏观/政策/商品/地缘</b>与<b>持仓及组合方向</b>相关条目"
+              "（原始 <b>%d</b> 条 → 保留 <b>%d</b> 条，上限 %d 条）。"
+              "低于 2 分的条目（个股行情播报、异动传闻、体育/社会新闻等）一律不写入。"
+              "消息面来源日期 <b>%s</b>%s"
+              % (nf["raw_kx"], nf["raw_ths"], nf["raw_total"], len(items),
+                 config.NEWS_MAX_ITEMS, kx_date, sync_note))
 
     # ---------- 海外宏观 ----------
     u10 = g.get("US10Y") or {}
@@ -817,11 +960,11 @@ def sec4(d):
         _orow(d, "<b>Brent 原油</b>", "BRENT", 2) +
         _orow(d, "LME 铝", "LME_AL", 2, note="南山铝业成本端"))
 
-    # ---------- 黄金双因子 ----------
+    # ---------- 黄金双因子（每条腿独立判定） ----------
     gf = gold_factor(d)
-    if gf["known"]:
-        b_mark = "<span class='tag g'>满足</span>" if gf["b_ok"] else "<span class='tag r'>未满足</span>"
-        y_mark = "<span class='tag g'>满足</span>" if gf["y_ok"] else "<span class='tag r'>未满足</span>"
+    if gf["b_known"]:
+        b_mark = ("<span class='tag g'>满足</span>" if gf["b_ok"]
+                  else "<span class='tag r'>未满足</span>")
         # 条件满足时写「已低于阈值 X」，未满足才写「需再跌 X」——
         # 否则会出现「需再跌 -2.21 美元」这种反向表述（2026-11-06 实测）。
         if gf["b_ok"]:
@@ -830,6 +973,11 @@ def sec4(d):
         else:
             b_line = ("Brent <b>%.2f</b> 美元（阈值 &lt; %.0f，需再跌 <b>%.2f</b> 美元） —— %s"
                       % (gf["brent"], gf["b_th"], gf["b_gap"], b_mark))
+    else:
+        b_line = "Brent —— <span class='na'>%s</span>" % NA
+    if gf["y_known"]:
+        y_mark = ("<span class='tag g'>满足</span>" if gf["y_ok"]
+                  else "<span class='tag r'>未满足</span>")
         if gf["y_ok"]:
             y_line = ("美10Y<b>实际收益率(TIPS)</b> <b>%.2f%%</b>（阈值 &lt; %.2f%%，"
                       "<b>已低于阈值 %.2f 个百分点</b>） —— %s"
@@ -837,57 +985,70 @@ def sec4(d):
         else:
             y_line = ("美10Y<b>实际收益率(TIPS)</b> <b>%.2f%%</b>（阈值 &lt; %.2f%%，需回落 <b>%.2f</b> 个百分点） —— %s"
                       % (gf["tips"], gf["y_th"], gf["y_gap"], y_mark))
-        if gf["trigger"]:
-            concl = ("<b>结论：双因子判定为「满足」</b>（任一因子达标即触发）。"
-                     "黄金 002611 额外加仓信号<b>成立</b>，按既有规则执行（单次≤1000 元、间隔≥1 周）。")
-            gcls = "good"
-        else:
-            concl = ("<b>结论：双因子判定为「未满足」</b>（两个因子均未达标）。"
-                     "黄金 002611 额外加仓信号<b>不成立</b>，常规月定投照常，<b>不加额外仓位</b>。")
-            gcls = "warn"
-        u = gf["u"]
-        if u.get("ytd_min") is not None:
-            thr_note = ("<br><b>阈值可达性（2026 全年官方真实收益率曲线）</b>："
-                        "10Y TIPS 年内区间 <b>%.2f%% ~ %.2f%%</b>，共 %d 个发布日中有 "
-                        "<b>%d 天</b>低于 %.2f%% 阈值，最后一次低于阈值是 <b>%s</b>。"
-                        % (u["ytd_min"], u["ytd_max"], u["ytd_days"],
-                           u["days_below_thr"], config.GOLD_FACTOR_TIPS_10Y,
-                           u.get("last_below_date") or "—"))
-            thr_note += ("<br><span class='na'>口径说明：2026-10-30 起因子②由「美10Y名义 "
-                         "&lt; 4.3%%」改为「10Y 实际收益率(TIPS) &lt; %.2f%%」—— 旧口径全年"
-                         "仅 58 天低于 4.3%%（最后一次 2026-04-20），实际等同永久停买；"
-                         "实际利率才是持有黄金的真实机会成本。</span>"
-                         % config.GOLD_FACTOR_TIPS_10Y)
-        else:
-            thr_note = ""
     else:
-        b_line = "Brent —— <span class='na'>%s</span>" % NA
         y_line = "美10Y实际收益率(TIPS) —— <span class='na'>%s</span>" % NA
+
+    if gf["status"] == "trigger":
+        concl = ("<b>结论：双因子判定为「满足」</b>（任一因子达标即触发）。"
+                 "黄金 002611 额外加仓信号<b>成立</b>，按既有规则执行（单次≤1000 元、间隔≥1 周）。")
+        gcls = "good"
+    elif gf["status"] == "not_trigger":
+        concl = ("<b>结论：双因子判定为「未满足」</b>（两个因子均未达标）。"
+                 "黄金 002611 额外加仓信号<b>不成立</b>，常规月定投照常，<b>不加额外仓位</b>。")
+        gcls = "warn"
+    elif gf["status"] == "partial":
+        miss = "Brent" if not gf["b_known"] else "美10Y实际收益率(TIPS)"
+        concl = ("<b>结论：条件不全，不能判「未满足」</b>（%s 数据暂未获取）。"
+                 "已知的另一条腿未达标，但缺失的这条腿一旦达标即触发 —— "
+                 "本报告<b>不宣称</b>信号触发，也<b>不宣称</b>未触发。" % miss)
+        gcls = "warn"
+    else:
         concl = ("<b>结论：双因子判定无法完成</b>（数据缺口）。"
                  "本报告<b>不宣称</b>信号触发，也<b>不宣称</b>未触发。")
         gcls = "warn"
+
+    u = gf["u"]
+    if u.get("ytd_min") is not None:
+        thr_note = ("<br><b>阈值可达性（2026 全年官方真实收益率曲线）</b>："
+                    "10Y TIPS 年内区间 <b>%.2f%% ~ %.2f%%</b>，共 %d 个发布日中有 "
+                    "<b>%d 天</b>低于 %.2f%% 阈值，最后一次低于阈值是 <b>%s</b>。"
+                    % (u["ytd_min"], u["ytd_max"], u["ytd_days"],
+                       u["days_below_thr"], config.GOLD_FACTOR_TIPS_10Y,
+                       u.get("last_below_date") or "—"))
+        thr_note += ("<br><span class='na'>口径说明：2026-10-30 起因子②由「美10Y名义 "
+                     "&lt; 4.3%%」改为「10Y 实际收益率(TIPS) &lt; %.2f%%」—— 旧口径全年"
+                     "仅 58 天低于 4.3%%（最后一次 2026-04-20），实际等同永久停买；"
+                     "实际利率才是持有黄金的真实机会成本。</span>"
+                     % config.GOLD_FACTOR_TIPS_10Y)
+    else:
         thr_note = ""
 
-    # ---------- 持仓标的的消息 ----------
-    ann = news.get("ann") or []
+    # ---------- 持仓标的的消息：只收重点公告 ----------
+    ann = nf["ann"]
     a_rows = ""
-    for it in ann[:10]:
+    for it in ann:
         a_rows += ("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
                    % (it.get("name") or "—", it.get("date") or "—",
                       it.get("title") or "—", it.get("type") or "—"))
     if not a_rows:
-        a_rows = ("<tr><td colspan='4' class='na'>%s —— 持仓标的近 3 日无公告返回</td></tr>"
-                  % NA)
+        a_rows = ("<tr><td colspan='4' class='na'>%s —— 近 3 日持仓标的公告 %d 条中无重点条目</td></tr>"
+                  % (NA, nf["ann_raw"]))
+    a_note = ("持仓公告来自东方财富公告接口（近 3 个自然日，原始 <b>%d</b> 条），"
+              "只保留<b>业绩/经营数据、资本运作、重大合同、风险状态、股东回报</b>类重点公告"
+              "（保留 <b>%d</b> 条，上限 %d 条）；董事会决议、股东大会、投资者关系活动记录"
+              "等例行公告不写入。关键节点：<b>10/29 南山铝业三季报</b>、<b>10/31 隆基绿能三季报</b>。"
+              % (nf["ann_raw"], len(ann), config.NEWS_ANN_MAX))
 
     tpl = """
 <section id="s4"><h2>四、消息面汇总</h2>
-<h3 class="sub">国内政策与市场快讯</h3>
-<table><tr><th>时间</th><th>标题</th></tr>
-{kx_rows}</table>
-<p class="na">{kx_note}</p>
-<h3 class="sub">同花顺快讯（第二源 · 含异动/政策标签）</h3>
-<table><tr><th>时间</th><th>标题</th><th>标签</th><th>来源</th></tr>
-{ths_rows}</table>
+<div class="box"><b>本章口径：只挑重点</b> —— 快讯两个来源合并去重后按重要度打分，
+只保留<b>宏观/政策/商品/地缘</b>与<b>持仓及组合方向</b>相关的条目；
+<b>任何个股行情动向、异动传闻、财经杂闻一律不写入</b>。
+持仓公告同样只收重点类别，例行公告不写入。原始条数与保留条数都列在下方，可逐条核对。</div>
+<h3 class="sub">重点快讯（已筛选 · 两源合并）</h3>
+<table><tr><th>时间</th><th>类别</th><th>标题</th><th>来源</th></tr>
+{n_rows}</table>
+<p class="na">{n_note}</p>
 <h3 class="sub">海外宏观（含日元因子）</h3>
 <table><tr><th>指标</th><th>数据</th><th>影响</th></tr>
 <tr><td>USD/JPY</td><td>{boj}</td><td>日元贬值利好出口链、压制进口成本</td></tr>
@@ -912,18 +1073,17 @@ def sec4(d):
 {concl}{thr_note}<br>
 <b>执行</b>：维持常规月定投 1000 元；额外加仓按上述结论执行。
 </div>
-<h3 class="sub">持仓标的的消息</h3>
+<h3 class="sub">持仓标的的消息（仅重点公告）</h3>
 <table><tr><th>标的</th><th>日期</th><th>公告 / 动态</th><th>类型</th></tr>
 {a_rows}</table>
-<p class="na">持仓公告来自东方财富公告接口（近 3 个自然日），关键节点：
-<b>10/29 南山铝业三季报</b>、<b>10/31 隆基绿能三季报</b>。</p>
+<p class="na">{a_note}</p>
 </section>"""
-    return F(tpl, na=NA, kx_rows=kx_rows, kx_note=kx_note, us_rows=us_rows,
-             ths_rows=ths_rows, nikkei=nikkei, us2y=gy(d, "US2Y"), slope=slope,
+    return F(tpl, na=NA, n_rows=n_rows, n_note=n_note, us_rows=us_rows,
+             nikkei=nikkei, us2y=gy(d, "US2Y"), slope=slope,
              us_rows2=(_orow(d, "道琼斯", "DJIA") + _orow(d, "标普500", "SPX") +
                         _orow(d, "纳斯达克综合", "NDX")),
              com_rows=com_rows, gcls=gcls, b_line=b_line, y_line=y_line,
-             concl=concl, thr_note=thr_note, a_rows=a_rows,
+             concl=concl, thr_note=thr_note, a_rows=a_rows, a_note=a_note,
              boj=boj,
              ujpy=("%.3f" % g["USDJPY"]["close"]
                    if (g.get("USDJPY") or {}).get("close") is not None else NA),
@@ -1090,7 +1250,7 @@ def sec4b(d):
 
 
 def sec11(d):
-    """附录：关键数据汇总（模板第 12 块）。"""
+    """附录：关键数据汇总（模板第 13 块）。"""
     g = d.get("global") or {}
     ix = d.get("indexes") or {}
     f = d.get("fund_flow") or {}
@@ -1131,16 +1291,32 @@ def sec11(d):
             ("板块：%s" % top_in["name"]) if top_in else ""))
 
     # 基金账户汇总（附录加一行，两账户合并看）
+    fnav_d = d.get("fund_nav") or {}
     f_inv = sum(f2[4] for f2 in config.FUND_ACCOUNT)
-    f_gain = sum(f2[5] for f2 in config.FUND_ACCOUNT)
+    f_gain_snap = sum(f2[5] for f2 in config.FUND_ACCOUNT)
+    f_mv_live = 0.0
+    f_live = 0
+    for f2 in config.FUND_ACCOUNT:
+        nv = fnav_d.get(f2[0]) or {}
+        if nv.get("mv_now"):
+            f_mv_live += float(nv["mv_now"])
+            f_live += 1
+    if f_live == len(config.FUND_ACCOUNT):
+        f_mv = f_mv_live
+        f_gain = f_mv - f_inv
+        f_basis = "最新净值实时换算（%d/25 只）" % f_live
+    else:
+        f_mv = f_inv + f_gain_snap
+        f_gain = f_gain_snap
+        f_basis = "App 口径快照（实时覆盖 %d/25 只）" % f_live
     f_rate = (f_gain / f_inv * 100) if f_inv else None
     rows += ("<tr><td>基金账户·总投入</td><td>%.2f 元</td>"
-             "<td>25 只场外，累计收益 %+.2f 元（%s）</td></tr>"
-             % (f_inv, f_gain,
-                ("%+.2f%%" % f_rate) if f_rate is not None else NA))
+             "<td>25 只场外（App 汇总快照，基准日 %s）</td></tr>"
+             % (f_inv, config.FUND_SNAPSHOT_DATE))
     rows += ("<tr><td>基金账户·当前市值</td><td>%.2f 元</td>"
-             "<td>＝总投入 + 累计收益（App 口径快照）</td></tr>"
-             % (f_inv + f_gain))
+             "<td>＝总投入 + 累计收益 %+.2f 元（%s）· %s</td></tr>"
+             % (f_mv, f_gain,
+                ("%+.2f%%" % f_rate) if f_rate is not None else NA, f_basis))
 
     tpl = """
 <section id="s11"><h2>附录：关键数据汇总</h2>
@@ -1330,7 +1506,11 @@ def sec6b(d):
     """
     fnav = d.get("fund_nav") or {}
     rows = ""
-    tot_inv = tot_gain = 0.0
+    tot_inv = 0.0
+    tot_gain = 0.0          # ★实时口径累计收益（份额×最新净值 − 投入）
+    tot_gain_snap = 0.0
+    tot_mv = 0.0
+    live = 0                # 实时口径覆盖只数
     win = lose = flat = 0
     tp_rows = ""
     theme = {}
@@ -1338,18 +1518,29 @@ def sec6b(d):
     nav_dates = set()
     for code, name, th, ftype, inv, gain, proxy, direction in config.FUND_ACCOUNT:
         tot_inv += inv
-        tot_gain += gain
-        if gain > 0:
-            win += 1
-        elif gain < 0:
-            lose += 1
-        else:
-            flat += 1
-        total = inv + gain
-        rate = (gain / inv * 100) if inv else None
+        tot_gain_snap += gain
         nav = fnav.get(code) or {}
         if nav.get("date"):
             nav_dates.add(nav["date"])
+        # ---- 口径：优先「最新净值实时换算」（份额＝快照市值 ÷ 锚定日净值）----
+        mv_now = nav.get("mv_now")
+        if mv_now:
+            total = float(mv_now)
+            g_now = total - inv
+            rate = float(nav.get("rate_now")) if nav.get("rate_now") is not None else None
+            live += 1
+        else:
+            total = inv + gain
+            g_now = gain
+            rate = (gain / inv * 100) if inv else None
+        tot_gain += g_now
+        tot_mv += total
+        if g_now > 0:
+            win += 1
+        elif g_now < 0:
+            lose += 1
+        else:
+            flat += 1
         t = _tp_tier(rate)
         if t:
             thr, frac = t
@@ -1367,23 +1558,23 @@ def sec6b(d):
                  "<td>{ty}</td><td>{inv}</td><td>{g}</td><td>{r}</td><td>{nav}</td>"
                  "<td>{nd}</td><td>{np}</td><td>{mv}</td><td>{tp}</td></tr>"
                  ).format(n=name, c=code, th=th, ty=ftype,
-                          inv="%.2f" % inv, g="%+.2f" % gain,
+                          inv="%.2f" % inv, g="%+.2f" % g_now,
                           r=("%+.2f%%" % rate) if rate is not None else NA,
                           nav=("%.4f" % nav["nav"]) if nav.get("nav") else NA,
                           nd=nav.get("date") or NA,
                           np=(("%+.2f%%" % nav["pct"]) if nav.get("pct") is not None
                               else '<span class="na">—</span>'),
-                          mv="%.2f" % total,
+                          mv=("%.2f" % total),
                           tp=("<span class='tag r'>+%.0f%%档 减%.0f%%</span>"
                               % (t[0], t[1] * 100)) if t
                           else "<span class='tag n'>未触发</span>")
         a = theme.setdefault(th, [0.0, 0.0, 0])
         a[0] += inv
-        a[1] += gain
+        a[1] += g_now
         a[2] += 1
         b = typeagg.setdefault(ftype, [0.0, 0.0, 0])
         b[0] += inv
-        b[1] += gain
+        b[1] += g_now
         b[2] += 1
 
     theme_rows = ""
@@ -1415,32 +1606,36 @@ def sec6b(d):
                      % (d.get("trade_date") or NA))
     tpl = """
 <section id="s6b"><h2>六·补、基金账户（场外申赎口径 · 25 只）</h2>
-<div class="box"><b>账户概况</b>：总投入 <b>{tinv}</b> 元｜累计收益 <b>{tgain}</b> 元｜
+<div class="box"><b>账户概况</b>：总投入 <b>{tinv}</b> 元｜当前市值 <b>{tmv}</b> 元｜累计收益 <b>{tgain}</b> 元｜
 整体收益率 <b>{overall}</b>｜{win} 盈 / {lose} 亏 / {flat} 平｜
 本次抓取到的净值日期：{nav_note}。<br>
-<span class='na'>投入与累计收益为 App 汇总快照（基准日 2026-10-24）；单位净值、当日净值涨跌为天天基金最新披露值（真实抓取）。</span></div>
+<span class='na'>投入为 App 汇总快照（基准日 2026-10-24）；<b>当前市值 / 累计收益 / 收益率 / 止盈档位按最新净值实时换算</b>
+（份额＝快照市值 ÷ 2026-10-23 锚定净值），实时口径覆盖 <b>{live}/25</b> 只，其余回退到快照口径。
+⚠️ 前提：快照之后没有申购/赎回；若已交易，份额会有偏差，以 App 实际份额为准。
+单位净值、净值日期、当日净值涨跌为天天基金最新披露值（真实抓取）。</span></div>
 <h3 class="sub">25 只明细</h3>
 <table><tr><th>基金</th><th>跟踪主题</th><th>申赎类型</th><th>投入资金(元)</th>
 <th>累计收益(元)</th><th>收益率</th><th>最新净值</th><th>净值日期</th>
-<th>净值当日涨跌</th><th>市值(元)</th><th>止盈档位</th></tr>{rows}</table>
+<th>净值当日涨跌</th><th>当前市值(元)</th><th>止盈档位</th></tr>{rows}</table>
 <h3 class="sub">主题聚合</h3>
 <table><tr><th>跟踪主题</th><th>只数</th><th>投入资金(元)</th><th>累计收益(元)</th><th>收益率</th></tr>{theme_rows}</table>
 <h3 class="sub">申赎类型聚合</h3>
 <table><tr><th>申赎类型</th><th>只数</th><th>投入资金(元)</th><th>累计收益(元)</th><th>收益率</th></tr>{type_rows}</table>
 <h3 class="sub">止盈档位执行清单</h3>
-<table><tr><th>基金</th><th>代码</th><th>累计收益率</th><th>档位</th><th>应减市值(元)</th><th>状态</th></tr>{tp_rows}</table>
+<table><tr><th>基金</th><th>代码</th><th>当前收益率</th><th>档位</th><th>应减市值(元)</th><th>状态</th></tr>{tp_rows}</table>
 {tp_timing}
 <div class="box warn"><b>场外口径铁律</b>：25 只全部场外申赎，<b>盘中无报价、无盘中止损</b>；
 申赎按当日收盘净值成交，<b>15:00 为当日截止线</b>，之后提交按下一交易日净值成交。
 境内 T+1 确认、赎回款 T+1 到账；QDII T+2~T+3 确认、赎回款 T+3~T+7。
 ⇒ 减仓资金<b>不可当日再投</b>（不做跨品种赎回重投）。
-<br><b>本节限制</b>：25 只的<b>份额未记录</b>，无法把「当日净值涨跌」折算成持仓金额变动
-（QDII 净值还要滞后 2~3 天）—— 本节只给净值层面的真实涨跌，不编造当日盈亏金额。</div>
+<br><b>本节限制</b>：单日净值涨跌不折算当日盈亏金额（QDII 净值还要滞后 2~3 天）——
+本节给的是<b>按最新净值换算的当前市值与当前收益率</b>，不是单日盈亏。</div>
 {tp_timing}
 </section>"""
     return F(tpl, rows=rows, theme_rows=theme_rows, type_rows=type_rows,
              tp_rows=tp_rows, nav_note=nav_note, tp_timing=tp_timing,
              tinv="%.2f" % tot_inv, tgain="%+.2f" % tot_gain,
+             tmv="%.2f" % tot_mv, live=live,
              overall=("%+.2f%%" % overall) if overall is not None else NA,
              win=win, lose=lose, flat=flat)
 
@@ -1472,20 +1667,28 @@ def sec7(d):
         return price((pf.get(c) or {}).get("close"))
 
     comm = tone(d, "515880")
-    # 黄金双因子：数据接通后必须给真实结论，不能再写"无法判定"
+    # 黄金双因子：每条腿独立判定 —— 缺失的腿写「数据暂未获取」，
+    # 但绝不抹掉另一条已知腿的结论，也绝不把已成立的信号降级成「无法判定」。
     gf = gold_factor(d)
-    if gf["known"]:
-        if gf["trigger"]:
-            gold_tag = '<span class="tag g">✅ 信号成立</span>'
-        else:
-            gold_tag = '<span class="tag r">❌ 未满足</span>'
-        gold_txt = ("Brent <b>%.2f</b>（阈值 &lt; %.0f）%s；美10Y实际收益率(TIPS) <b>%.2f%%</b>"
-                    "（阈值 &lt; %.2f%%）%s" % (
-                        gf["brent"], gf["b_th"], "满足" if gf["b_ok"] else "未满足",
-                        gf["tips"], gf["y_th"], "满足" if gf["y_ok"] else "未满足"))
+    if gf["status"] == "trigger":
+        gold_tag = '<span class="tag g">✅ 信号成立</span>'
+    elif gf["status"] == "not_trigger":
+        gold_tag = '<span class="tag r">❌ 未满足</span>'
+    elif gf["status"] == "partial":
+        gold_tag = '<span class="tag y">⚠️ 条件不全</span>'
     else:
         gold_tag = '<span class="tag n">⏳ 无法判定</span>'
-        gold_txt = "Brent 与美10Y实际收益率(TIPS) 数据暂未获取"
+    if gf["b_known"]:
+        b7 = ("Brent <b>%.2f</b>（阈值 &lt; %.0f）%s"
+              % (gf["brent"], gf["b_th"], "满足" if gf["b_ok"] else "未满足"))
+    else:
+        b7 = "Brent <span class='na'>%s</span>" % NA
+    if gf["y_known"]:
+        y7 = ("美10Y实际收益率(TIPS) <b>%.2f%%</b>（阈值 &lt; %.2f%%）%s"
+              % (gf["tips"], gf["y_th"], "满足" if gf["y_ok"] else "未满足"))
+    else:
+        y7 = "美10Y实际收益率(TIPS) <span class='na'>%s</span>" % NA
+    gold_txt = b7 + "；" + y7
     tpl = """
 <section id="s7"><h2>七、此前推论验证</h2>
 <table><tr><th>推论</th><th>结果</th><th>当日数据</th></tr>
@@ -1884,6 +2087,208 @@ def sec9(d):
              note=f["note"])
 
 
+def render_val_family(val, rule, pairs, cs_pe, noun, tag):
+    """渲染一个「低估判定族」：表格 + 双条件信号检查 + 距触发差距 + 阈值可达性。
+
+    第十章【②】红利系与【③】消费/食品/白酒族**同构**，共用这一个函数 ——
+    避免两套判定逻辑各自漂移（规则、差距算法、可达性算法必须完全一致）。
+
+    val    : 蛋卷估值 dict（键 = 报告键）
+    rule   : {"yield_min":.., "pe_pct_max":..}
+    pairs  : [(报告键, 展示名), ...] —— 表格顺序
+    cs_pe  : 中证官网自算 PE 分位 dict（每项带 dj_key）→ 第二源交叉验证；可为 None
+    noun   : 全不命中时的措辞（如「三个红利系指数」）
+    tag    : 族标记（如「【②】」），用于小节文案
+    返回 (rows_html, note_html, block_html)
+    """
+    rows = ""
+    parts = []
+    hit_idx = []
+    y_rel, p_rel = [], []
+    y_gap_abs, p_gap_abs = [], []
+    val_date = ""
+    for key, disp in pairs:
+        it = val.get(key)
+        if not it:
+            continue
+        if not val_date:
+            val_date = it.get("date") or ""
+        y = it.get("yield")
+        y_txt = ("%.2f%%" % (y * 100)) if y is not None else NA
+        pe = it.get("pe")
+        pe_txt = ("%.2f" % pe) if pe else NA
+        pep = it.get("pe_pct")
+        pep_txt = ("%.0f%%" % (pep * 100)) if pep is not None else NA
+        pbp = it.get("pb_pct")
+        pbp_txt = ("%.0f%%" % (pbp * 100)) if pbp is not None else NA
+        st, hit, why = valuation_dual(y, pep, rule)
+        if hit:
+            hit_idx.append(it.get("name") or disp)
+        rows += ("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td>"
+                 "<td>%s</td><td>%s</td></tr>"
+                 % (it.get("name") or disp, y_txt, pe_txt, pep_txt,
+                    pbp_txt, ("<span class='tag g'>%s</span>" % st) if hit
+                    else "<span class='tag n'>%s</span>" % st))
+        parts.append("%s 股息率 %s、PE 分位 %s —— %s"
+                     % (it.get("name") or disp, y_txt, pep_txt, dual_short(st)))
+    if rows:
+        note = ("数据源：蛋卷指数估值（估值日 %s）；PE 分位区间为其历史分位。"
+                % (val_date or "最新"))
+    else:
+        note = "估值数据未获取"
+
+    # ---- 结论 ----
+    if hit_idx:
+        verdict = ("<b>结论：可分批建底仓</b> —— %s 双条件同时成立"
+                   "（股息率 ≥ %.1f%% 且 PE 历史分位 ≤ %.0f%%）。"
+                   % ("、".join(hit_idx), rule["yield_min"] * 100,
+                      rule["pe_pct_max"] * 100))
+    else:
+        verdict = ("<b>结论：观察，不建底仓</b> —— %s均未同时满足"
+                   "「股息率 ≥ %.1f%% 且 PE 历史分位 ≤ %.0f%%」双条件。"
+                   % (noun, rule["yield_min"] * 100, rule["pe_pct_max"] * 100))
+
+    # ---- 距触发的差距：每条腿分开算；**已过阈值的腿缺口记 0**，不可能被当成瓶颈腿 ----
+    gap_parts = []
+    for key, disp in pairs:
+        it = val.get(key)
+        if not it:
+            continue
+        y = it.get("yield")
+        pep = it.get("pe_pct")
+        bits = []
+        if y is not None:
+            yg = (rule["yield_min"] - y) * 100
+            if yg > 0:
+                bits.append("股息率 %s（还差 %.2f 个百分点）"
+                            % ("%.2f%%" % (y * 100), yg))
+                y_rel.append(yg / (rule["yield_min"] * 100))
+                y_gap_abs.append(yg)
+            else:
+                bits.append("股息率 %s（已过阈值）" % ("%.2f%%" % (y * 100)))
+                y_rel.append(0.0)
+                y_gap_abs.append(0.0)
+        else:
+            bits.append("股息率 %s（无法量化）" % NA)
+        if pep is not None:
+            pg = (pep - rule["pe_pct_max"]) * 100
+            if pg > 0:
+                bits.append("PE 分位 %s（还差 %.0f 个百分点）"
+                            % ("%.0f%%" % (pep * 100), pg))
+                p_rel.append(pg / (rule["pe_pct_max"] * 100))
+                p_gap_abs.append(pg)
+            else:
+                bits.append("PE 分位 %s（已过阈值）" % ("%.0f%%" % (pep * 100)))
+                p_rel.append(0.0)
+                p_gap_abs.append(0.0)
+        else:
+            bits.append("PE 分位 %s（无法量化）" % NA)
+        gap_parts.append("%s %s" % (it.get("name") or disp, "、".join(bits)))
+    if hit_idx:
+        # ✅ 已命中：**绝不写「还差多少」「瓶颈腿」** —— 那是未命中时的措辞，
+        #    命中时再说「它要先回到阈值以内」是自相矛盾。
+        bottleneck = None
+        gap = ("<br><b>当前状态</b>：%s 双条件已同时成立"
+               "（股息率与 PE 历史分位均已越过阈值），本族<b>无卡点</b>。"
+               % "、".join(hit_idx))
+    elif gap_parts:
+        if y_rel and p_rel:
+            bottleneck = ("PE 历史分位" if (sum(p_rel) / len(p_rel)) >= (sum(y_rel) / len(y_rel))
+                          else "股息率")
+        elif p_rel:
+            bottleneck = "PE 历史分位"
+        elif y_rel:
+            bottleneck = "股息率"
+        else:
+            bottleneck = "—"
+        gap = ("<br><b>距触发还差多少</b>：" + "；".join(gap_parts) + "。"
+               "<b>瓶颈腿是「%s」</b> —— 它要先回到阈值以内，另一条腿才谈得上闭合。"
+               % bottleneck)
+    else:
+        bottleneck = "—"
+        gap = ""
+
+    # ---- 阈值可达性（第二源交叉验证）：中证官网 10 年日K自算 PE 分位 ----
+    thr_parts = []
+    xcheck = []
+    last_dates = []
+    today_d = datetime.now(CST).date()
+    for _code, _it in (cs_pe or {}).items():
+        if _it.get("pe_pct_le_thr_days") is None:
+            continue
+        _last = (_it.get("last_le_thr_date") or "").strip()
+        _ago = ""
+        if _last:
+            try:
+                _dt = datetime.strptime(_last, "%Y-%m-%d").date()
+                _dd = (today_d - _dt).days
+                # ⚠️ 不要只按年格式化：2 天会写成「0.0 年」（看起来像数据错误）
+                if _dd <= 1:
+                    _ago = "，就在今天"
+                elif _dd < 30:
+                    _ago = "，距今 %d 天" % _dd
+                else:
+                    _ago = "，距今 %.1f 年" % (_dd / 365.0)
+                last_dates.append((_dt, _last))
+            except Exception:
+                _ago = ""
+        thr_parts.append(
+            "%s PE 分位 ≤ %.0f%% 的历史天数 %d/%d（%.1f%%），最近一次在 %s%s"
+            % (_it.get("name") or _code, rule["pe_pct_max"] * 100,
+               _it["pe_pct_le_thr_days"], _it.get("bars") or 0,
+               (_it.get("pe_pct_le_thr_ratio") or 0) * 100, _last or "—", _ago))
+        _dj = val.get(_it.get("dj_key") or "") or {}
+        if _dj.get("pe_pct") is not None:
+            xcheck.append("%s 中证自算 %.0f%% vs 蛋卷 %.0f%%"
+                          % (_it.get("name") or _code, _it.get("pe_pct") * 100,
+                             _dj.get("pe_pct") * 100))
+    if thr_parts:
+        _xc = ("（%s）" % "；".join(xcheck)) if xcheck else ""
+        if last_dates:
+            _rdate, _rstr = max(last_dates)
+            _dd = (today_d - _rdate).days
+            _yrs = _dd / 365.0
+            if _dd <= 1:
+                _summary = ("<b>最近一次触阈就在今天（%s）</b> —— PE 腿刚刚回到低位区；"
+                            % _rstr)
+            elif _dd < 30:
+                _summary = ("<b>最近一次触阈在 %s（距今 %d 天）</b> —— PE 腿已 %d 天没有就位过；"
+                            % (_rstr, _dd, _dd))
+            else:
+                _summary = ("<b>最近一次触阈在 %s（距今 %.1f 年）</b> —— PE 腿已连续 %.1f 年没有就位过；"
+                            % (_rstr, _yrs, _yrs))
+        else:
+            _summary = ""
+        _yp = [x for x in y_gap_abs if x > 0]
+        _pp = [x for x in p_gap_abs if x > 0]
+        if bottleneck == "PE 历史分位" and _yp and _pp:
+            _gap_txt = ("所以%s的卡点是 <b>PE 分位</b>：股息率只差 %.2f~%.2f 个百分点，"
+                        "PE 分位却差 %.0f~%.0f 个百分点 —— "
+                        % (tag, min(_yp), max(_yp), min(_pp), max(_pp)))
+        elif bottleneck == "股息率" and _yp and _pp:
+            _gap_txt = ("所以%s的卡点是 <b>股息率</b>：股息率差 %.2f~%.2f 个百分点，"
+                        "PE 分位差 %.0f~%.0f 个百分点 —— "
+                        % (tag, min(_yp), max(_yp), min(_pp), max(_pp)))
+        else:
+            _gap_txt = ""
+        thr = ("<br><b>阈值可达性（第二源交叉验证 · 中证官网 10 年日K自算 PE 分位）</b>："
+               + "；".join(thr_parts) + "。" + _xc + "。" + _summary + _gap_txt +
+               ("<b>双条件已满足 → 可按既定纪律分批建底仓</b>。" if hit_idx
+                else "<b>短期靠股息率达标无法触发</b>。"))
+    else:
+        thr = ""
+
+    block = ("<div class='box'><b>信号检查（双条件）</b>："
+             + ("；".join(parts) + "。" if parts else "估值数据未获取。")
+             + "判定规则：<b>股息率 ≥ %.1f%%　AND　PE 历史分位 ≤ %.0f%%</b>，"
+               "两条件同时成立才算低估。股息率<b>自身</b>的历史分位免费接口不提供，"
+               "此处用 PE 历史分位作估值冷热参照，<b>不与股息率分位混用</b>。"
+               "<b>判定采用蛋卷口径</b>，中证官网自算分位只作交叉验证，不改变判定结果。"
+             % (rule["yield_min"] * 100, rule["pe_pct_max"] * 100)
+             + verdict + gap + thr + "</div>")
+    return rows, note, block
+
+
 def sec10(d):
     we = d["watch_etfs"]
     # 监控 ETF 行（有色/稀有金属/电力/红利低波）
@@ -1996,58 +2401,40 @@ def sec10(d):
     cpe = d.get("csindex_pe") or {}
     drule = config.VALUATION_RULE["dividend"]
     mrule = config.VALUATION_RULE["metal"]
+    crule = config.VALUATION_RULE["consumer"]
 
     def dual(yield_v, pe_pct, rule):
         return valuation_dual(yield_v, pe_pct, rule)
 
-    # 【②】红利系：蛋卷 —— 股息率与 PE 分位都有
-    val_rows = ""
-    val_parts = []
-    hit_idx = []
-    for code, (_disp, key) in config.VALUATION_INDEXES.items():
-        it = val.get(key)
-        if not it:
-            continue
-        y = it.get("yield")
-        y_txt = ("%.2f%%" % (y * 100)) if y is not None else NA
-        pe = it.get("pe")
-        pe_txt = ("%.2f" % pe) if pe else NA
-        pep = it.get("pe_pct")
-        pep_txt = ("%.0f%%" % (pep * 100)) if pep is not None else NA
-        pbp = it.get("pb_pct")
-        pbp_txt = ("%.0f%%" % (pbp * 100)) if pbp is not None else NA
-        st, hit, why = dual(y, pep, drule)
-        if hit:
-            hit_idx.append(it.get("name") or _disp)
-        val_rows += ("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td>"
-                     "<td>%s</td><td>%s</td></tr>"
-                     % (it.get("name") or _disp, y_txt, pe_txt, pep_txt,
-                        pbp_txt, ("<span class='tag g'>%s</span>" % st) if hit
-                        else "<span class='tag n'>%s</span>" % st))
-        val_parts.append("%s 股息率 %s、PE 分位 %s（%s）"
-                         % (it.get("name") or _disp, y_txt, pep_txt, st))
-    if val_rows:
-        val_note = ("数据源：蛋卷指数估值（估值日 %s）；PE 分位区间为其历史分位。"
-                    % (val.get("HLDB", {}).get("date") or "最新"))
+    # 【②】红利系 与 【③】消费/食品/白酒族：**同一套判定逻辑**（render_val_family）
+    #   规则、差距算法、可达性算法必须完全一致，否则两族会各自漂移。
+    val_rows, val_note, val_block = render_val_family(
+        val, drule, config.DIVIDEND_PAIRS, d.get("csindex_pe_div") or {},
+        "三个红利系指数", "【②】")
+    cons_rows, cons_note, cons_block = render_val_family(
+        val, crule, config.CONSUMER_PAIRS, d.get("csindex_pe_cons") or {},
+        "三只消费系指数", "【③】")
+    # 阈值差异说明：数字全部现算，不写死（每天股息率都在变）
+    _cy = []
+    _below = 0
+    for _k, _disp in config.CONSUMER_PAIRS:
+        _it = val.get(_k) or {}
+        if _it.get("yield") is not None:
+            _cy.append("%s %.2f%%" % (_it.get("name") or _disp, _it["yield"] * 100))
+            if _it["yield"] < drule["yield_min"]:
+                _below += 1
+    if _cy and _below == len(_cy):
+        _eff = "会把这一族全部落空"
+    elif _below:
+        _eff = "其中 %d 只落空" % _below
+    elif _cy:
+        _eff = "这一族反而全部达标"
     else:
-        val_note = "估值数据未获取"
-    if hit_idx:
-        val_verdict = ("<b>结论：可分批建底仓</b> —— %s 双条件同时成立"
-                       "（股息率 ≥ %.1f%% 且 PE 历史分位 ≤ %.0f%%）。"
-                       % ("、".join(hit_idx), drule["yield_min"] * 100,
-                          drule["pe_pct_max"] * 100))
-    else:
-        val_verdict = ("<b>结论：观察，不建底仓</b> —— 三个红利系指数均未同时满足"
-                       "「股息率 ≥ %.1f%% 且 PE 历史分位 ≤ %.0f%%」双条件。"
-                       % (drule["yield_min"] * 100, drule["pe_pct_max"] * 100))
-    val_block = (
-        "<div class='box'><b>信号检查（双条件）</b>："
-        + ("；".join(val_parts) + "。" if val_parts else "估值数据未获取。")
-        + "判定规则：<b>股息率 ≥ %.1f%%　AND　PE 历史分位 ≤ %.0f%%</b>，"
-          "两条件同时成立才算低估。股息率<b>自身</b>的历史分位免费接口不提供，"
-          "此处用 PE 历史分位作估值冷热参照，<b>不与股息率分位混用</b>。"
-        % (drule["yield_min"] * 100, drule["pe_pct_max"] * 100)
-        + val_verdict + "</div>")
+        _eff = "本日股息率数据暂未获取"
+    cons_note2 = ("消费族阈值与红利系分开：红利系股息率 ≥ %.1f%%，消费/食品/白酒 ≥ %.1f%%"
+                  "（2026-11-17 定）。套用红利系 %.1f%% %s —— %s。"
+                  % (drule["yield_min"] * 100, crule["yield_min"] * 100,
+                     drule["yield_min"] * 100, _eff, "、".join(_cy) or NA))
 
     # 【①】金属类：PE 分位走中证官网自算（中证有色 930708 / 中证稀有 930632）
     # ⚠️ 金属股的股息率免费接口拿不到（中证官网不提供、蛋卷 63 个指数无金属行业）
@@ -2076,6 +2463,37 @@ def sec10(d):
     if met_rows:
         met_note = ("数据源：中证指数官网 index-perf（peg 字段＝PE，%s 根日K自算历史分位）。"
                     % (cpe.get(config.METAL_INDEXES[0][0], {}) or {}).get("bars", 0))
+        # ---- 阈值可达性：回答「PE 腿多久就位过、上次是什么时候」 ----
+        # 没有这一段，结论就永远只有「条件不全」四个字，读者感觉整块不动。
+        thr_parts = []
+        pe_leg = []
+        for code, name in config.METAL_INDEXES:
+            it = cpe.get(code) or {}
+            if it.get("pe_pct_le_thr_days") is None:
+                continue
+            thr_parts.append(
+                "%s PE 分位 ≤ %.0f%% 的历史天数 %d/%d（%.1f%%），最近一次在 %s"
+                % (it.get("name") or name, mrule["pe_pct_max"] * 100,
+                   it["pe_pct_le_thr_days"], it.get("bars") or 0,
+                   (it.get("pe_pct_le_thr_ratio") or 0) * 100,
+                   it.get("last_le_thr_date") or "—"))
+            pep_i = it.get("pe_pct")
+            pe_leg.append(pep_i is not None and pep_i <= mrule["pe_pct_max"])
+        if thr_parts:
+            if pe_leg and all(pe_leg):
+                pe_state = "当前 PE 腿<b>已过阈值</b>"
+            elif pe_leg and any(pe_leg):
+                pe_state = "当前 PE 腿<b>部分过阈值</b>"
+            else:
+                pe_state = "当前 PE 腿<b>未过阈值</b>"
+            met_thr = ("<br><b>阈值可达性（PE 分位 ≤ %.0f%%）</b>：%s。"
+                       "<b>本块结构性无法闭合</b>：股息率腿在免费数据源里<b>不存在</b>"
+                       "（中证官网 index-perf 无股息率字段、蛋卷无金属行业），"
+                       "所以它<b>不是「还没到」，而是永远缺一腿</b> —— %s；"
+                       "股息率腿需人工或付费源补齐后才能真正闭合。"
+                       % (mrule["pe_pct_max"] * 100, "；".join(thr_parts), pe_state))
+        else:
+            met_thr = ""
         met_block = (
             "<div class='box'><b>信号检查（双条件 · 同构规则）</b>："
             + ("；".join(met_parts) + "。" if met_parts else "金属指数估值未获取。")
@@ -2083,10 +2501,69 @@ def sec10(d):
             % (mrule["yield_min"] * 100, mrule["pe_pct_max"] * 100)
             + "<b>股息率腿对金属类缺数据</b>（中证官网不提供、蛋卷无金属行业），"
               "因此本块<b>只完成 PE 腿</b>，<b>双条件未闭合 → 不自动触发建底仓</b>；"
-              "PE 腿通过只说明估值处于历史低位，仍需人工确认股息率后再决定。</div>")
+              "PE 腿通过只说明估值处于历史低位，仍需人工确认股息率后再决定。"
+            + met_thr + "</div>")
     else:
         met_note = "金属指数估值未获取"
         met_block = "<div class='box'><b>信号检查（双条件 · 同构规则）</b>：金属指数估值未获取，本日不做方向性结论。</div>"
+
+    # ---- 全市场估值扫描（蛋卷 63 只指数，2026-11-17 新增）----
+    # 目的：回答「除了这两块，还有别的板块是不是低估」—— 把全市场一次摊开。
+    scan = d.get("valuation_scan") or {}
+    sc_thr = config.VALUATION_SCAN
+
+    def _pv(v):
+        return NA if v is None else "%.0f%%" % (v * 100)
+
+    def _yv(v):
+        # 股息率保留两位小数 —— 4.07% 与 4.13% 的差别是判定关键，不能抹成整数
+        return NA if v is None else "%.2f%%" % (v * 100)
+
+    def _nv(v):
+        return NA if v is None else ("%.2f" % v)
+
+    def _srow5(it):
+        return ("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
+                % (it.get("name") or NA, _yv(it.get("yield")), _nv(it.get("pe")),
+                   _pv(it.get("pe_pct")), _pv(it.get("pb_pct"))))
+
+    cheap_rows = "".join(_srow5(it) for it in (scan.get("pe_cheap") or [])[:sc_thr["top_n"]])
+    hy_rows = "".join(_srow5(it) for it in (scan.get("high_yield") or [])[:sc_thr["top_n"]])
+    na_rows = "".join(
+        "<tr><td>%s</td><td>%s</td><td>%s</td></tr>"
+        % (it.get("name") or NA, _yv(it.get("yield")), _pv(it.get("pb_pct")))
+        for it in (scan.get("pe_unavailable") or []))
+    hits = scan.get("hits") or []
+    if not scan:
+        # ⚠️ 扫描数据缺失时**不得**写「今日没有指数满足」—— 那把「未知」说成了「零」。
+        hits_block = "<b>低估命中</b>：<span class='na'>全市场估值扫描数据暂未获取</span>，本日不做全市场低估结论。"
+        scan_concl = ""
+        cheap_rows = ("<tr><td colspan='5'><span class='na'>全市场估值扫描数据暂未获取</span></td></tr>")
+        hy_rows = ("<tr><td colspan='5'><span class='na'>全市场估值扫描数据暂未获取</span></td></tr>")
+        na_rows = ("<tr><td colspan='3'><span class='na'>全市场估值扫描数据暂未获取</span></td></tr>")
+    else:
+        if hits:
+            hits_block = ("<b>低估命中</b>：%s —— 股息率 ≥ %.1f%% 且 PE 历史分位 ≤ %.0f%% "
+                          "两条腿同时成立。"
+                          % ("、".join(it.get("name") or "" for it in hits),
+                             sc_thr["hit_yield_min"] * 100, sc_thr["pe_pct_max"] * 100))
+        else:
+            hits_block = ("<b>低估命中</b>：无 —— 今日全市场没有指数同时满足两条腿。")
+        scan_concl = ("两条腿在市场上<b>近乎互斥</b> —— PE 分位最低的一批是成长/科技/地产"
+                      "（股息率天然 0.5~2.5%%），股息率最高的一批 PE 分位普遍在 50~99%%。"
+                      "所以<b>「高股息」与「低估值」同时成立的窗口极窄</b>，"
+                      "这才是本块长期「不低估」的根本原因，不是没有数据。")
+    if scan:
+        scan_note = ("数据源：蛋卷指数估值（估值日 %s），共 %d 只指数。"
+                     "扫描口径：低 PE 分位线 PE 历史分位 ≤ %.0f%%、高股息线股息率 ≥ %.1f%%、"
+                     "低估命中线股息率 ≥ %.1f%% 且 PE 历史分位 ≤ %.0f%%。"
+                     % (scan.get("date") or "最新", scan.get("total") or 0,
+                        sc_thr["pe_pct_max"] * 100, sc_thr["yield_min"] * 100,
+                        sc_thr["hit_yield_min"] * 100, sc_thr["pe_pct_max"] * 100))
+    else:
+        scan_note = "全市场估值扫描数据暂未获取。"
+    scan_block = ("<div class='box'><b>结论</b>：%s<br>%s</div>"
+                  % (hits_block, scan_concl))
 
     tpl = """
 <section id="s10"><h2>十、低估 · 低拥挤板块跟踪</h2>
@@ -2113,15 +2590,39 @@ def sec10(d):
 <p class="na">{val_note}</p>
 {val_block}
 <p class="na">电力ETF {t1}；红利低波 {t2}。</p>
+<h3 class="sub">【③ 消费 / 食品 / 白酒（低估候选）】</h3>
+<table><tr><th>指数</th><th>股息率</th><th>PE</th><th>PE历史分位</th><th>PB历史分位</th><th>综合判定</th></tr>
+{cons_rows}</table>
+<p class="na">{cons_note}</p>
+{cons_block}
+<p class="na">{cons_note2}</p>
 <h3 class="sub">【监控节奏状态行】</h3>
 <table><tr><th>标的</th><th>最新价</th><th>信号状态</th><th>连续相对强弱（对上证）</th></tr>
 {pace_rows}</table>
 <p class="na">连续相对强弱＝逐日比较该标的与上证的日涨跌幅，从最新一根日K（{bench_date}）往前数连续同向的天数。</p>
+<h3 class="sub">【全市场估值扫描（{scan_total} 只指数）】</h3>
+<p class="na">{scan_note}</p>
+<table><tr><th>低 PE 分位（PE历史分位 ≤ {sc_pe}）</th><th>股息率</th><th>PE</th><th>PE历史分位</th><th>PB历史分位</th></tr>
+{cheap_rows}</table>
+<table><tr><th>高股息（股息率 ≥ {sc_y}）</th><th>股息率</th><th>PE</th><th>PE历史分位</th><th>PB历史分位</th></tr>
+{hy_rows}</table>
+{scan_block}
+<table><tr><th>PE 不可用（PE ≤ 0，板块亏损）</th><th>股息率</th><th>PB历史分位</th></tr>
+{na_rows}</table>
+<p class="na">PE ≤ 0 的指数（板块整体亏损）其 PE 历史分位是退化值，<b>不计入低 PE 分位名单</b>，
+避免把「PE 不可用」误报成「零分位极度低估」。</p>
 </section>"""
     return F(tpl, rows=rows, rows2=rows2, al_row=al_row,
              util_row=util_row, nsi_txt=nsi_txt,
              val_rows=val_rows, val_note=val_note, val_block=val_block,
+             cons_rows=cons_rows, cons_note=cons_note, cons_block=cons_block,
+             cons_note2=cons_note2,
              met_rows=met_rows, met_note=met_note, met_block=met_block,
+             cheap_rows=cheap_rows, hy_rows=hy_rows, na_rows=na_rows,
+             scan_block=scan_block, scan_note=scan_note,
+             scan_total=(scan.get("total") or 0),
+             sc_pe="%.0f%%" % (sc_thr["pe_pct_max"] * 100),
+             sc_y="%.1f%%" % (sc_thr["yield_min"] * 100),
              d11=price((we.get("159611") or {}).get("close"), 3),
              d12=pct((we.get("159611") or {}).get("pct")),
              d21=price((we.get("512890") or {}).get("close"), 3),
@@ -2187,7 +2688,7 @@ def render(d):
 <title>A股持仓每日复盘 {dt}</title><style>{css}</style></head><body>
 <div class="wrap"><nav><h4>目 录</h4>{nav}</nav><main>
 <div class="hero"><h1>A股持仓每日复盘 · {dt} 周{wd}</h1>
-<div class="sub">1年期持仓执行计划 v3.0 ｜ 生成时间 {gen} (UTC+8) ｜ 行情口径：{src_txt} ｜ 数据源：东方财富 · 新浪财经 · 腾讯财经 · 美国财政部官方收益率曲线 ｜ 结构：十章 + 新因子预留位 + 附录（共 12 块）</div></div>
+<div class="sub">1年期持仓执行计划 v3.0 ｜ 生成时间 {gen} (UTC+8) ｜ 行情口径：{src_txt} ｜ 数据源：东方财富 · 新浪财经 · 腾讯财经 · 美国财政部官方收益率曲线 ｜ 结构：十章 + 新因子预留位 + 基金账户 + 附录（共 {nblocks} 块）</div></div>
 <div class="cards">{ch}</div>
 <div class="trigger {ok}"><h3>{head}</h3>
 <div class="cnt">今日触发 {hit} / {tot}</div>
@@ -2208,6 +2709,7 @@ document.querySelectorAll('nav a').forEach(function(a){
 </script>
 </body></html>"""
     return F(tpl, dt=dt, css=CSS, nav=nav, wd=wd, gen=gen, ch=ch, src_txt=src_txt,
+             nblocks=len(NAV),
              ok=("ok" if (hit > 0 or ihit > 0) else ""),
              head=("✅ 有触发项，请按第八章执行" if hit
                    else ("⚠️ 收盘未触发，但有盘中击穿" if ihit

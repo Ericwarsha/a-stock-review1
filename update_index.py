@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 站点索引维护：扫描 site/ 下 YYYY-MM-DD.html，按日期倒序重建 index.html。
-保留最近 30 篇。纯标准库。
+保留最近 7 篇（2026-12-08 起执行「仅保留一周」策略，site/ 本身也已按 7 天
+窗口剪枝，见 publish.py 的 prune_site）。纯标准库。
 
 用法： python update_index.py [site目录]
 """
@@ -10,6 +11,9 @@ import re
 import sys
 
 PAT = re.compile(r"^(\d{4}-\d{2}-\d{2})\.html$")
+
+# 索引里最多列几篇（与 publish.py 的保留窗口一致）
+KEEP = 7
 
 CARDS = """
 <style>
@@ -67,7 +71,7 @@ def build(site):
             files.append(m.group(1))
     files.sort(reverse=True)
     total = len(files)
-    files = files[:30]
+    files = files[:KEEP]
 
     cards = []
     for i, d in enumerate(files):
